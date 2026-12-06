@@ -5,6 +5,46 @@ export interface Message {
   content: string;
   sources?: Source[];
   weakMatches?: boolean; // No passage reached the minimum relevance: sources are the closest ones
+  // What produced this answer, recorded per turn so that continuing an old chat under new
+  // settings never rewrites the record of the earlier answers. Absent on questions, on the
+  // error reply, and on answers saved before this feature existed.
+  conditions?: TurnConditions;
+}
+
+/** The conditions one answer ran under: the settings used, and which documents were searched. */
+export interface TurnConditions {
+  /** Verbatim, system_prompt included: a record of what ran has to be what ran. */
+  settings: ChatSettings;
+  /** The chat request's `document_ids`; `undefined` means every document was searched. */
+  documentIds: string[] | undefined;
+}
+
+/** One saved chat, as stored under its own localStorage key. */
+export interface Conversation {
+  id: string;
+  schemaVersion: number;
+  title: string;
+  /** ISO 8601. */
+  createdAt: string;
+  /** ISO 8601. */
+  updatedAt: string;
+  messages: Message[];
+}
+
+/** A conversation's entry in the index: enough to list it without loading it. */
+export interface ConversationIndexEntry {
+  id: string;
+  title: string;
+  /** ISO 8601. */
+  updatedAt: string;
+}
+
+/** The one small entry listing every saved chat, and which one reopens on the next visit. */
+export interface ConversationIndex {
+  schemaVersion: number;
+  activeId: string | null;
+  /** Newest `updatedAt` first. */
+  entries: ConversationIndexEntry[];
 }
 
 export interface Source {
