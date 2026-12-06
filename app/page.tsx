@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDropzone, type DropEvent } from 'react-dropzone';
 import ReactMarkdown from 'react-markdown';
+import ChatList from './components/ChatList';
 import DocumentTree from './components/DocumentTree';
 import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
@@ -23,6 +24,8 @@ import SettingsModal, { loadSettings } from './components/SettingsModal';
 import type {
   ChatResponse,
   ChatSettings,
+  Conversation,
+  ConversationIndexEntry,
   DiagnosticsResult,
   Document,
   DocumentsResponse,
@@ -31,6 +34,24 @@ import type {
   UploadResponse,
 } from './types';
 import { DEFAULT_SETTINGS } from './types';
+import {
+  CONVERSATION_SCHEMA_VERSION,
+  conversationTitle,
+  restorableMessages,
+} from '@/lib/conversations';
+import {
+  browserStore,
+  loadConversation,
+  loadIndex,
+  removeConversation,
+  saveConversation,
+  setActiveId,
+} from '@/lib/conversation-store';
+import {
+  allConversationsToMarkdown,
+  conversationToMarkdown,
+  exportFilename,
+} from '@/lib/conversation-export';
 import { summarizeUploads } from '@/lib/upload-summary';
 import {
   DESELECTED_KEY,
@@ -142,6 +163,14 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // Which half of the sidebar is showing.
+  const [panelTab, setPanelTab] = useState<'chats' | 'docs'>('chats');
+  // The saved chats in this browser, newest first, and which one is on screen.
+  const [conversationEntries, setConversationEntries] = useState<ConversationIndexEntry[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [conversationStartedAt, setConversationStartedAt] = useState<string | null>(null);
+  // The title of a chat that wouldn't fit in storage; stays until dismissed.
+  const [storageFull, setStorageFull] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -668,6 +697,126 @@ export default function Home() {
 
   const searchScope = scopeLabel(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
 
+  // ---------------------------------------------------------------- saved chats
+  //
+  // Chats live in this browser's localStorage, one entry each (see lib/conversation-store).
+  // Documents are different: they sit in Pinecone and follow the student to any device.
+  // Everything here is skipped when storage can't be used, so the chat itself still works.
+
+  /** Re-read the list of saved chats after a change. */
+  const refreshEntries = useCallback(() => {
+    const store = browserStore();
+    if (!store) return;
+    setConversationEntries(loadIndex(store).entries);
+  }, []);
+
+  /** Hand the student a file. Used for one chat and for all of them. */
+  const downloadMarkdown = (filename: string, text: string) => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  /**
+   * Save the conversation on screen and return its id. The id and start time are made on the
+   * first turn and kept for the rest of the chat, so every save updates one entry.
+   */
+  const persistConversation = useCallback(
+    (history: Message[], id: string | null, startedAt: string | null): string | null => {
+      const store = browserStore();
+      if (!store || history.length === 0) return id;
+
+      const now = new Date().toISOString();
+      const conversationId = id ?? crypto.randomUUID();
+      const firstQuestion = history.find((message) => message.role === 'user')?.content ?? '';
+      const conversation: Conversation = {
+        id: conversationId,
+        schemaVersion: CONVERSATION_SCHEMA_VERSION,
+        title:
+          conversationEntries.find((entry) => entry.id === conversationId)?.title ??
+          conversationTitle(firstQuestion),
+        createdAt: startedAt ?? now,
+        updatedAt: now,
+        messages: history,
+      };
+
+      const result = saveConversation(store, conversation);
+      if (result.ok) {
+        setActiveId(store, conversationId);
+        setConversationEntries(loadIndex(store).entries);
+        return conversationId;
+      }
+      // Nothing is deleted to make room: the student decides what goes.
+      if (result.reason === 'full') setStorageFull(conversation.title);
+      return conversationId;
+    },
+    [conversationEntries],
+  );
+
+  /** Put a saved chat back on screen, saving the one being left. */
+  const openConversation = (id: string) => {
+    const store = browserStore();
+    if (!store) return;
+    persistConversation(messages, activeConversationId, conversationStartedAt);
+
+    const conversation = loadConversation(store, id);
+    if (!conversation) {
+      setError("That chat couldn't be opened. It may have been cleared from this browser.");
+      refreshEntries();
+      return;
+    }
+    setMessages(restorableMessages(conversation.messages));
+    setActiveConversationId(conversation.id);
+    setConversationStartedAt(conversation.createdAt);
+    setActiveId(store, conversation.id);
+    setInput('');
+    setError(null);
+    setExpandedSources(new Set());
+  };
+
+  const renameConversation = (id: string, title: string) => {
+    const store = browserStore();
+    if (!store) return;
+    const conversation = loadConversation(store, id);
+    if (!conversation) return;
+    const result = saveConversation(store, { ...conversation, title });
+    if (!result.ok && result.reason === 'full') setStorageFull(title);
+    refreshEntries();
+  };
+
+  const deleteConversation = (id: string) => {
+    const store = browserStore();
+    if (!store) return;
+    removeConversation(store, id);
+    if (id === activeConversationId) {
+      setMessages([]);
+      setActiveConversationId(null);
+      setConversationStartedAt(null);
+    }
+    refreshEntries();
+  };
+
+  const exportConversation = (id: string) => {
+    const store = browserStore();
+    if (!store) return;
+    const conversation = loadConversation(store, id);
+    if (!conversation) return;
+    downloadMarkdown(exportFilename(conversation), conversationToMarkdown(conversation));
+  };
+
+  const exportAllConversations = () => {
+    const store = browserStore();
+    if (!store) return;
+    const saved = loadIndex(store)
+      .entries.map((entry) => loadConversation(store, entry.id))
+      .filter((conversation): conversation is Conversation => conversation !== null);
+    const today = new Date().toISOString().slice(0, 10);
+    downloadMarkdown(`mba-copilot-chats-${today}.md`, allConversationsToMarkdown(saved));
+  };
+
   const handleNewChat = () => {
     if (messages.length > 0 && !confirm('Start a new chat? Current conversation will be cleared.')) {
       return;
@@ -737,6 +886,23 @@ export default function Home() {
           </div>
         )}
 
+        {/* No room left for chats. Nothing is deleted to make space: the student chooses. */}
+        {storageFull && (
+          <div
+            role="alert"
+            className="fixed top-0 left-0 right-0 z-50 bg-amber-100 border-b border-amber-300 px-4 py-2 text-center text-sm text-amber-900"
+          >
+            There&apos;s no room left in this browser to save &ldquo;{storageFull}&rdquo;. Download your
+            chats, then delete the ones you don&apos;t need.
+            <button onClick={exportAllConversations} className="ml-3 underline font-medium">
+              Download all chats
+            </button>
+            <button onClick={() => setStorageFull(null)} className="ml-3 hover:underline">
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* Settings Modal */}
         <SettingsModal
           key={settingsOpen ? 'open' : 'closed'}
@@ -756,7 +922,32 @@ export default function Home() {
         >
           <div className="p-4 border-b border-slate-200">
             <div className="flex items-center justify-between mb-4">
-              <h2 className="font-semibold text-slate-800">Documents</h2>
+              <div className="flex items-center gap-1" role="tablist" aria-label="Sidebar sections">
+                <button
+                  role="tab"
+                  aria-selected={panelTab === 'chats'}
+                  onClick={() => setPanelTab('chats')}
+                  className={`px-2.5 py-1 text-sm font-semibold rounded-lg transition-colors ${
+                    panelTab === 'chats'
+                      ? 'bg-columbia-50 text-columbia-800'
+                      : 'text-slate-500 hover:bg-slate-100'
+                  }`}
+                >
+                  Chats
+                </button>
+                <button
+                  role="tab"
+                  aria-selected={panelTab === 'docs'}
+                  onClick={() => setPanelTab('docs')}
+                  className={`px-2.5 py-1 text-sm font-semibold rounded-lg transition-colors ${
+                    panelTab === 'docs'
+                      ? 'bg-columbia-50 text-columbia-800'
+                      : 'text-slate-500 hover:bg-slate-100'
+                  }`}
+                >
+                  Docs
+                </button>
+              </div>
               <button
                 onClick={() => setSidebarOpen(false)}
                 className="p-1 hover:bg-slate-100 rounded lg:hidden"
@@ -765,6 +956,8 @@ export default function Home() {
               </button>
             </div>
 
+            {panelTab === 'docs' && (
+              <>
             {/* Upload Area */}
             <div
               {...getRootProps()}
@@ -820,22 +1013,37 @@ export default function Home() {
                 </button>
               </div>
             )}
+              </>
+            )}
           </div>
 
           {/* Document Tree */}
           <div className="flex-1 overflow-y-auto p-4">
-            {/* Always shown, so a student can create folders before uploading anything */}
-            <DocumentTree
-              documents={documents}
-              selectedIds={selectedDocIds}
-              onSelectionChange={changeSelection}
-              onDelete={deleteDocument}
-              folders={folders}
-              onFoldersChange={changeFolders}
-              onMove={moveDocuments}
-              working={treeWork ?? (isUploading ? 'Uploading…' : null)}
-              onWorkingChange={changeTreeWork}
-            />
+            {panelTab === 'docs' ? (
+              /* Always shown, so a student can create folders before uploading anything */
+              <DocumentTree
+                documents={documents}
+                selectedIds={selectedDocIds}
+                onSelectionChange={changeSelection}
+                onDelete={deleteDocument}
+                folders={folders}
+                onFoldersChange={changeFolders}
+                onMove={moveDocuments}
+                working={treeWork ?? (isUploading ? 'Uploading…' : null)}
+                onWorkingChange={changeTreeWork}
+              />
+            ) : (
+              <ChatList
+                entries={conversationEntries}
+                activeId={activeConversationId}
+                onOpen={openConversation}
+                onRename={renameConversation}
+                onDelete={deleteConversation}
+                onExport={exportConversation}
+                onNewChat={handleNewChat}
+                onExportAll={exportAllConversations}
+              />
+            )}
           </div>
 
           {/* Resize Handle */}
