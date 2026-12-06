@@ -163,6 +163,8 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // Which answers have their "Answered with" record open.
+  const [expandedConditions, setExpandedConditions] = useState<Set<number>>(new Set());
   // Which half of the sidebar is showing.
   const [panelTab, setPanelTab] = useState<'chats' | 'docs'>('chats');
   // The saved chats in this browser, newest first, and which one is on screen.
@@ -234,7 +236,7 @@ export default function Home() {
     setDocumentsError("Couldn't load your documents. Reload the page to try again.");
   }, []);
 
-  // Load settings and the student's empty folders on mount
+  // Load settings, the student's empty folders, and the chat they were last in, on mount
   useEffect(() => {
     // localStorage only exists in the browser, so it can't seed the initial
     // (server-rendered) state; syncing it in once after mount is intended.
@@ -242,6 +244,19 @@ export default function Home() {
     setSettings(loadSettings());
     foldersRef.current = readStoredList(FOLDERS_KEY);
     setFolders(foldersRef.current);
+
+    const store = browserStore();
+    if (!store) return; // No history in this browser; the chat itself still works.
+    const index = loadIndex(store);
+    setConversationEntries(index.entries);
+    if (!index.activeId) return;
+    const conversation = loadConversation(store, index.activeId);
+    if (!conversation) return;
+    // Settings are deliberately left alone: the student's current ones stand, and each
+    // answer carries the record of what produced it.
+    setMessages(restorableMessages(conversation.messages));
+    setActiveConversationId(conversation.id);
+    setConversationStartedAt(conversation.createdAt);
   }, []);
 
   useEffect(() => {
@@ -287,10 +302,19 @@ export default function Home() {
     if (scope === null) return;
 
     const userMessage = input.trim();
+    const asked: Message[] = [...messages, { role: 'user', content: userMessage }];
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    setMessages(asked);
     setIsLoading(true);
     setError(null);
+
+    /** Save the chat once a turn has finished, keeping its id and start time. */
+    const rememberConversation = (history: Message[]) => {
+      const saved = persistConversation(history, activeConversationId, conversationStartedAt);
+      if (!saved) return;
+      setActiveConversationId(saved.id);
+      setConversationStartedAt(saved.createdAt);
+    };
 
     try {
       const res = await fetch('/api/backend/chat', {
@@ -310,25 +334,30 @@ export default function Home() {
       }
 
       const data: ChatResponse = await res.json();
-      setMessages((prev) => [
-        ...prev,
+      const answered: Message[] = [
+        ...asked,
         {
           role: 'assistant',
           content: data.answer,
           sources: data.sources,
           weakMatches: data.weak_matches,
+          // What produced this answer, recorded now: changing Settings later must not
+          // rewrite the record of an answer that already ran.
+          conditions: { settings, documentIds: scope },
         },
-      ]);
+      ];
+      setMessages(answered);
+      rememberConversation(answered);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'An error occurred';
       setError(errorMessage);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: 'Sorry, I encountered an error. Please try again.',
-        },
-      ]);
+      // No conditions on the error reply: nothing was retrieved, so there is nothing to record.
+      const failed: Message[] = [
+        ...asked,
+        { role: 'assistant', content: 'Sorry, I encountered an error. Please try again.' },
+      ];
+      setMessages(failed);
+      rememberConversation(failed);
     } finally {
       setIsLoading(false);
     }
@@ -725,9 +754,13 @@ export default function Home() {
    * first turn and kept for the rest of the chat, so every save updates one entry.
    */
   const persistConversation = useCallback(
-    (history: Message[], id: string | null, startedAt: string | null): string | null => {
+    (
+      history: Message[],
+      id: string | null,
+      startedAt: string | null,
+    ): { id: string; createdAt: string } | null => {
       const store = browserStore();
-      if (!store || history.length === 0) return id;
+      if (!store || history.length === 0) return null;
 
       const now = new Date().toISOString();
       const conversationId = id ?? crypto.randomUUID();
@@ -747,11 +780,12 @@ export default function Home() {
       if (result.ok) {
         setActiveId(store, conversationId);
         setConversationEntries(loadIndex(store).entries);
-        return conversationId;
+      } else if (result.reason === 'full') {
+        // Nothing is deleted to make room: the student decides what goes.
+        setStorageFull(conversation.title);
       }
-      // Nothing is deleted to make room: the student decides what goes.
-      if (result.reason === 'full') setStorageFull(conversation.title);
-      return conversationId;
+      // The ids stand either way, so the next turn updates this chat rather than forking it.
+      return { id: conversationId, createdAt: conversation.createdAt };
     },
     [conversationEntries],
   );
@@ -775,6 +809,7 @@ export default function Home() {
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+    setExpandedConditions(new Set());
   };
 
   const renameConversation = (id: string, title: string) => {
@@ -817,14 +852,21 @@ export default function Home() {
     downloadMarkdown(`mba-copilot-chats-${today}.md`, allConversationsToMarkdown(saved));
   };
 
+  /**
+   * Start a fresh chat. The one on screen is filed, not thrown away — which is why this no
+   * longer asks the student to confirm losing it.
+   */
   const handleNewChat = () => {
-    if (messages.length > 0 && !confirm('Start a new chat? Current conversation will be cleared.')) {
-      return;
-    }
+    persistConversation(messages, activeConversationId, conversationStartedAt);
+    const store = browserStore();
+    if (store) setActiveId(store, null);
     setMessages([]);
+    setActiveConversationId(null);
+    setConversationStartedAt(null);
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+    setExpandedConditions(new Set());
   };
 
   const toggleSources = (messageIndex: number) => {
@@ -837,6 +879,16 @@ export default function Home() {
     setExpandedSources(newExpanded);
   };
 
+
+  const toggleConditions = (messageIndex: number) => {
+    const newExpanded = new Set(expandedConditions);
+    if (newExpanded.has(messageIndex)) {
+      newExpanded.delete(messageIndex);
+    } else {
+      newExpanded.add(messageIndex);
+    }
+    setExpandedConditions(newExpanded);
+  };
   const handleMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
     setIsResizing(true);
@@ -1213,6 +1265,54 @@ export default function Home() {
                                   )}
                                 </div>
                               ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {/* What produced this answer. Shown as a record, never applied. */}
+                      {msg.conditions && (
+                        <div className="mt-3 pt-3 border-t border-slate-200">
+                          <button
+                            onClick={() => toggleConditions(i)}
+                            className="flex items-center gap-2 text-xs font-semibold text-slate-500 uppercase tracking-wide hover:text-columbia-600 transition-colors w-full"
+                          >
+                            {expandedConditions.has(i) ? (
+                              <ChevronDown className="w-4 h-4 text-slate-400" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-400" />
+                            )}
+                            Answered with
+                          </button>
+                          {expandedConditions.has(i) && (
+                            <div className="mt-2 text-xs text-slate-600 space-y-1">
+                              <p>
+                                <span className="font-medium text-slate-500">Model:</span>{' '}
+                                {msg.conditions.settings.chat_model}
+                              </p>
+                              <p>
+                                <span className="font-medium text-slate-500">Passages:</span>{' '}
+                                {msg.conditions.settings.top_k}
+                              </p>
+                              <p>
+                                <span className="font-medium text-slate-500">Minimum relevance:</span>{' '}
+                                {msg.conditions.settings.min_score}
+                              </p>
+                              <p>
+                                <span className="font-medium text-slate-500">Documents searched:</span>{' '}
+                                {msg.conditions.documentIds === undefined
+                                  ? 'every document'
+                                  : msg.conditions.documentIds.length === 0
+                                    ? 'no documents'
+                                    : `${msg.conditions.documentIds.length} of your documents`}
+                              </p>
+                              <details className="pt-1">
+                                <summary className="cursor-pointer font-medium text-slate-500">
+                                  Instructions in force
+                                </summary>
+                                <pre className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-slate-500 bg-slate-50 border border-slate-200 rounded p-2">
+                                  {msg.conditions.settings.system_prompt}
+                                </pre>
+                              </details>
                             </div>
                           )}
                         </div>
